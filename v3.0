@@ -1,0 +1,816 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WiFiManager.h>
+#include <Firebase_ESP_Client.h>
+#include <Wire.h>
+#include "time.h"
+#include "addons/TokenHelper.h"
+#include "addons/RTDBHelper.h"
+#include <ZMPT101B.h>
+#include <Preferences.h>
+
+// ═══════════════════════════════════════════════════════
+//  CONFIGURATION FIREBASE
+// ═══════════════════════════════════════════════════════
+#define API_KEY       "AIzaSyBKh306xUzi8_WW29-jlwUK9lVQZw4_x78"
+#define USER_EMAIL    "chebiba@gmail.com"
+#define USER_PASSWORD "chebiba@gmail.com"
+#define DATABASE_URL  "https://smart-hplus-irrigation-control-default-rtdb.europe-west1.firebasedatabase.app/"
+
+// ═══════════════════════════════════════════════════════
+//  PINS RELAIS  (actif HIGH — impulsion)
+//  Relay1 = impulsion ON  contacteur pompe
+//  Relay2 = impulsion OFF contacteur pompe
+//  Relay3 = vanne RIGHT
+//  Relay4 = vanne LEFT
+// ═══════════════════════════════════════════════════════
+#define RELAY_PUMP_ON    25
+#define RELAY_PUMP_OFF   26
+#define RELAY_VALVE_R    27
+#define RELAY_VALVE_L    33
+
+#define PULSE_MS        1000   // durée impulsion contacteur (ms)
+#define RESET_WIFI_PIN     0   // bouton BOOT → reset WiFi / redemarrage
+
+// Bouton BOOT : appui court = redemarrage simple, appui long = reset WiFi + redemarrage
+#define BUTTON_LONG_PRESS_MS   3000   // duree mini pour considerer un appui "long"
+#define BUTTON_DEBOUNCE_MS       50   // ignore les appuis plus courts (rebonds parasites)
+
+// ═══════════════════════════════════════════════════════
+//  SÉCURITÉ / ROBUSTESSE
+// ═══════════════════════════════════════════════════════
+// Nombre d'échecs CONSÉCUTIFS tolérés avant de considérer qu'il
+// ne s'agit plus d'un accroc réseau isolé mais d'un vrai blocage,
+// et de redémarrer la carte en dernier recours.
+#define MAX_CONSECUTIVE_FAILURES  5
+
+// Temps max d'attente de l'UID Firebase au démarrage avant redémarrage forcé.
+#define UID_WAIT_TIMEOUT_MS  60000UL   // 60 secondes
+
+// Redémarrage préventif périodique (limite les problèmes mémoire/heap
+// connus sur les connexions Firebase/SSL longue durée sur ESP32).
+#define RESTART_INTERVAL_MS  10800000UL   // 3 heures
+
+
+// ═══════════════════════════════════════════════════════
+//  ZMPT101B — MESURE TENSION AC
+// ═══════════════════════════════════════════════════════
+#define VOLTAGE_PIN          34
+#define FREQUENCY            50       // Hz réseau européen/africain
+#define SENSITIVITY_DEFAULT  500.0f   // valeur par défaut avant calibrage
+
+ZMPT101B voltageSensor(VOLTAGE_PIN, FREQUENCY);
+Preferences preferences;
+
+
+// ═══════════════════════════════════════════════════════
+//  XKC-Y26 — CAPTEUR FLUX EAU
+//  G = droite (RIGHT)  → pin 35
+//  SP = gauche (LEFT)  → pin 32
+// ═══════════════════════════════════════════════════════
+#define WATER_SENSOR_RIGHT  35   // G  — droite
+#define WATER_SENSOR_LEFT   32   // G  — gauche
+
+#define LIMIT_SWITCH_RIGHT   4   // Fin de course DROIT
+#define LIMIT_SWITCH_LEFT    15  // Fin de course GAUCHE
+
+
+// ═══════════════════════════════════════════════════════
+//  CHEMINS FIREBASE
+//  /writings/       = état temps réel (dernières valeurs, pour l'app)
+//  /writings/logs/  = dernier cycle complet (écrasé à chaque cycle, un seul nœud)
+//  /readings/       = commandes reçues depuis l'app
+// ═══════════════════════════════════════════════════════
+const char* PATH_TEMP      = "temperature";
+const char* PATH_IP        = "ip";
+const char* PATH_TIMESTAMP = "timestamp";
+const char* PATH_BOOT_TIME = "systemStartTime";
+const char* PATH_VOLTAGE   = "volt";
+const char* PATH_TEMPERATURE_CPU = "temperatureCPU";
+const char* PATH_SIGNAL_WIFI = "signalWifi";
+const char* PATH_WATER_RIGHT = "waterRight";
+const char* PATH_WATER_LEFT  = "waterLeft";
+
+const char* PATH_PUMP         = "/readings/pumpMotor";
+const char* PATH_VALVE        = "/readings/valveDirection";
+const char* PATH_CALIBRATE    = "/readings/calibrateVoltage";
+
+// ═══════════════════════════════════════════════════════
+//  OBJETS FIREBASE
+//  fbdo_write → setJSON (écriture capteurs / logs)
+//  fbdo_read  → getString (lecture commandes)
+//  Deux objets séparés pour éviter toute collision
+// ═══════════════════════════════════════════════════════
+FirebaseData   fbdo_write;
+FirebaseData   fbdo_read;
+FirebaseAuth   auth;
+FirebaseConfig config;
+FirebaseJson   json;
+
+// ═══════════════════════════════════════════════════════
+//  ÉTAT SYSTÈME
+// ═══════════════════════════════════════════════════════
+String uid;
+String databasePath;
+
+// UNKNOWN = état inconnu au démarrage (force la première exécution)
+enum PumpState { PUMP_UNKNOWN, PUMP_ON, PUMP_OFF };
+PumpState pumpState = PUMP_UNKNOWN;
+
+enum ValveState { VALVE_UNKNOWN, VALVE_RIGHT, VALVE_LEFT };
+ValveState valveState = VALVE_UNKNOWN;
+
+// Retour d'état de blocage de la vanne, exposé à l'application
+String valveBlockedStatus = "NON";
+String valveBlockedReason = "Aucun";
+
+bool     bootTimeSent = false;
+unsigned long sendDataPrevMillis = 0;
+const unsigned long SEND_INTERVAL = 5000; // 5 sec
+
+const char* NTP_SERVER = "pool.ntp.org";
+
+// ── Bouton BOOT (reset WiFi / redemarrage) ──────────────────────────
+// Géré par interruption matérielle : contrairement à un simple
+// digitalRead() dans loop(), l'interruption se déclenche MÊME SI
+// l'ESP32 est occupé ailleurs (delay(), appel Firebase bloquant,
+// impulsion relais, etc.). L'ISR reste minimale (pas de Serial, pas
+// de String, pas de Firebase) : elle mesure juste la durée de
+// l'appui. L'action réelle (redémarrage / reset WiFi) est faite
+// ensuite dans loop(), jamais dans l'ISR.
+volatile bool          buttonEventReady      = false;
+volatile unsigned long buttonPressStartISR   = 0;
+volatile unsigned long buttonPressDurationMs = 0;
+volatile bool          buttonIsPressed       = false;
+
+// ═══════════════════════════════════════════════════════
+//  LOG COMPLET DU CYCLE
+//  Capture TOUS les messages (pas seulement les erreurs),
+//  accumulés pendant le cycle courant, puis écrits (set, pas push)
+//  dans /writings/logs/ à la fin de chaque cycle. Un seul nœud,
+//  écrasé à chaque cycle : on garde toujours le DERNIER cycle
+//  complet, sans faire grossir la base indéfiniment.
+// ═══════════════════════════════════════════════════════
+String cycleLog = "";        // messages du cycle en cours
+unsigned long cycleLogCount = 0;   // compteur de cycles depuis le boot
+
+// ── Compteurs d'échecs consécutifs (par domaine) ──────────────────
+// Un échec isolé (accroc réseau) ne doit jamais déclencher un
+// redémarrage. Seule une série d'échecs consécutifs indique un
+// vrai blocage. Chaque compteur est remis à 0 dès qu'un appel réussit.
+int pumpReadFailCount   = 0;
+int valveReadFailCount  = 0;
+int sensorSendFailCount = 0;
+int cycleLogFailCount   = 0;
+
+// Fonction pour lire la température interne (spécifique ESP32)
+#ifdef __cplusplus
+extern "C" {
+#endif
+uint8_t temprature_sens_read();
+#ifdef __cplusplus
+}
+#endif
+
+// ═══════════════════════════════════════════════════════
+//  FONCTIONS UTILITAIRES
+// ═══════════════════════════════════════════════════════
+
+String ipToString(IPAddress ip) {
+  return String(ip[0]) + "." + String(ip[1]) + "."
+       + String(ip[2]) + "." + String(ip[3]);
+}
+
+unsigned long getEpochTime() {
+  time_t now;
+  struct tm timeinfo;
+  if (!getLocalTime(&timeinfo)) return 0;
+  time(&now);
+  return now;
+}
+
+// Impulsion relais actif HIGH :
+//   HIGH pendant PULSE_MS → actionne le contacteur
+//   LOW  → relâche (relais éteint, contacteur reste en position)
+void pulseRelay(int pin) {
+  digitalWrite(pin, HIGH);
+  delay(PULSE_MS);
+  digitalWrite(pin, LOW);
+}
+
+// Enregistre un message : affiché sur le Serial ET ajouté au log
+// du cycle courant, qui sera écrit dans Firebase à la fin du cycle.
+void logMsg(const String &msg) {
+  Serial.println(msg);
+  if (cycleLog.length() > 0) cycleLog += "\n";
+  cycleLog += msg;
+}
+
+// Déclaration anticipée : saveCycleLog() est utilisée par plusieurs
+// fonctions définies avant elle plus bas dans le fichier.
+void saveCycleLog();
+
+// Point d'échec fatal : dépassement du seuil d'échecs consécutifs
+// sur un domaine donné. On tente un dernier log (best-effort, peut
+// lui-même échouer si le réseau est réellement hors service) puis
+// on redémarre proprement.
+void fatalFailureRestart(const String &reason) {
+  logMsg("[Systeme] ECHEC PERSISTANT (" + String(MAX_CONSECUTIVE_FAILURES) +
+         " essais consecutifs) : " + reason + " -> redemarrage");
+  saveCycleLog();   // meilleure tentative pour tracer la cause avant reboot
+  delay(500);
+  ESP.restart();
+}
+
+// ═══════════════════════════════════════════════════════════════════
+//  ┌─────────────────────────────────────────────────────────────┐
+//  │   GESTION DU BOUTON BOOT — 4 PARTIES SEPAREES                │
+//  │   1) L'INTERRUPTION   : detecte l'appui, mesure sa duree     │
+//  │   2) LE TRAITEMENT    : decide quoi faire selon la duree     │
+//  │   3) LA TACHE         : verifie en continu, en parallele     │
+//  │   4) LE DEMARRAGE     : active tout ça (voir dans setup())   │
+//  └─────────────────────────────────────────────────────────────┘
+// ═══════════════════════════════════════════════════════════════════
+
+
+// ───────────────────────────────────────────────────────────────────
+//  PARTIE 1/4 : L'INTERRUPTION (ISR)
+//  Cette fonction est appelee AUTOMATIQUEMENT par le hardware de
+//  l'ESP32 des que le pin RESET_WIFI_PIN change d'etat (bouton
+//  appuye OU relache). Elle se declenche a n'importe quel moment,
+//  meme si le reste du programme est occupe (delay, Firebase...).
+//
+//  REGLE D'OR : une interruption doit etre la plus courte possible.
+//  Ici on fait UNIQUEMENT du calcul sur des variables "volatile"
+//  (obligatoire pour des variables modifiees par une interruption).
+//  INTERDIT dans une ISR : delay(), Serial.print(), String, accès
+//  flash/Preferences, WiFiManager... (risque de plantage watchdog).
+//  IRAM_ATTR = le code de cette fonction est charge en RAM (rapide
+//  et toujours disponible), pas en flash.
+// ───────────────────────────────────────────────────────────────────
+void IRAM_ATTR handleResetButtonISR() {
+
+  // Le bouton BOOT est cable en pull-up : au repos le pin est a HIGH,
+  // et passe a LOW quand on appuie dessus.
+  bool pressedNow = (digitalRead(RESET_WIFI_PIN) == LOW);
+  unsigned long now = millis();
+
+  if (pressedNow && !buttonIsPressed) {
+    // ── CAS 1 : le bouton VIENT d'etre appuye (front descendant) ──
+    // On note juste l'instant du debut de l'appui.
+    buttonIsPressed     = true;
+    buttonPressStartISR = now;
+
+  } else if (!pressedNow && buttonIsPressed) {
+    // ── CAS 2 : le bouton VIENT d'etre relache (front montant) ────
+    // On calcule combien de temps il est reste appuye,
+    // et on leve un drapeau pour dire "un appui est termine,
+    // quelqu'un doit venir le traiter".
+    buttonIsPressed       = false;
+    buttonPressDurationMs = now - buttonPressStartISR;
+    buttonEventReady      = true;   // <- signal lu par checkResetButton()
+  }
+}
+
+
+// ───────────────────────────────────────────────────────────────────
+//  PARTIE 2/4 : LE TRAITEMENT
+//  Contrairement a l'ISR, cette fonction tourne dans un contexte
+//  normal (pas une interruption) : elle peut donc utiliser sans
+//  risque WiFiManager, Firebase, delay(), etc.
+//  Elle est appelee en boucle par la tache buttonMonitorTask
+//  (PARTIE 3), jamais directement par l'interruption.
+// ───────────────────────────────────────────────────────────────────
+void checkResetButton() {
+
+  // Rien a faire si aucun appui n'a ete termine depuis la derniere fois
+  if (!buttonEventReady) return;
+
+  // On recupere la duree mesuree par l'ISR, puis on "consomme" le
+  // drapeau (on le remet a false) pour ne pas traiter 2 fois le
+  // meme appui. noInterrupts()/interrupts() protege cette copie
+  // au cas ou une nouvelle interruption arriverait pile a ce moment.
+  noInterrupts();
+  unsigned long duration = buttonPressDurationMs;
+  buttonEventReady = false;
+  interrupts();
+
+  // Filtre anti-rebond : un appui anormalement court (parasite
+  // electrique) est ignore.
+  if (duration < BUTTON_DEBOUNCE_MS) {
+    return;
+  }
+
+  // ── CAS A : APPUI LONG (3 secondes ou plus) ────────────────────
+  //           -> on efface les identifiants WiFi enregistres,
+  //              puis on redemarre. Au prochain demarrage, comme il
+  //              n'y a plus de WiFi sauvegarde, WiFiManager ouvrira
+  //              automatiquement son portail de configuration.
+  if (duration >= BUTTON_LONG_PRESS_MS) {
+    logMsg("[Bouton] Appui long detecte (" + String(duration) + "ms) -> reset WiFi");
+    saveCycleLog();              // on garde une trace avant de couper
+    WiFiManager wm;
+    wm.resetSettings();          // efface le WiFi sauvegarde
+    delay(500);
+    ESP.restart();
+
+  // ── CAS B : APPUI COURT (moins de 3 secondes) ──────────────────
+  //           -> simple redemarrage, le WiFi sauvegarde est conserve.
+  } else {
+    logMsg("[Bouton] Appui court detecte (" + String(duration) + "ms) -> redemarrage simple");
+    saveCycleLog();
+    delay(500);
+    ESP.restart();
+  }
+}
+
+
+// ───────────────────────────────────────────────────────────────────
+//  PARTIE 3/4 : LA TACHE DE SURVEILLANCE (FreeRTOS)
+//  Le probleme : loop() (PUMP/vanne/Firebase) est souvent bloquee
+//  plusieurs secondes (delay(5000), appels reseau...). Si on
+//  appelait checkResetButton() uniquement depuis loop(), on ne
+//  redemarrerait qu'apres cette pause -> pas instantane.
+//
+//  La solution : cette fonction tourne dans SA PROPRE tache
+//  FreeRTOS, independante de loop(). Elle est lancee une seule
+//  fois dans setup() (voir PARTIE 4) et boucle indefiniment,
+//  toute seule, en parallele du reste du programme.
+// ───────────────────────────────────────────────────────────────────
+void buttonMonitorTask(void *parameter) {
+  for (;;) {                              // boucle infinie de la tache
+    checkResetButton();                   // regarde si un appui est pret a etre traite
+    vTaskDelay(pdMS_TO_TICKS(20));        // pause de 20ms (equivalent delay(), mais
+                                           // qui ne bloque QUE cette tache, pas tout le CPU)
+  }
+}
+
+// ── PARTIE 4/4 : LE DEMARRAGE ──────────────────────────────────────
+// Cette derniere partie n'est pas ici : elle se trouve dans setup(),
+// avec les 2 lignes suivantes juste apres initWiFi() :
+//
+//   attachInterrupt(digitalPinToInterrupt(RESET_WIFI_PIN), handleResetButtonISR, CHANGE);
+//   xTaskCreatePinnedToCore(buttonMonitorTask, "ButtonMonitor", 4096, NULL, 1, NULL, 0);
+//
+// La 1ere ligne active la PARTIE 1 (l'interruption).
+// La 2eme ligne demarre la PARTIE 3 (la tache), qui elle-meme
+// appelle en boucle la PARTIE 2 (le traitement).
+
+// ═══════════════════════════════════════════════════════
+//  WIFI — WiFiManager
+// ═══════════════════════════════════════════════════════
+void initWiFi() {
+  // Bouton BOOT maintenu AU DEMARRAGE (avant que l'interruption ne
+  // soit active) → efface le WiFi sauvegarde. Cas du reset "a froid"
+  // (carte hors tension), complementaire de l'appui long en cours
+  // de fonctionnement gere par checkResetButton().
+  pinMode(RESET_WIFI_PIN, INPUT_PULLUP);
+  if (digitalRead(RESET_WIFI_PIN) == LOW) {
+    logMsg("[WiFi] Reinitialisation des identifiants...");
+    WiFiManager wm;
+    wm.resetSettings();
+    delay(1000);
+    ESP.restart();
+  }
+
+  WiFiManager wm;
+  wm.setConfigPortalTimeout(120); // 2 min pour configurer, sinon reboot
+
+  if (!wm.autoConnect("IrriPlus", "12345678")) {
+    logMsg("[WiFi] Echec de connexion -> redemarrage");
+    delay(3000);
+    ESP.restart();
+  }
+
+  logMsg("[WiFi] Connecte, IP : " + ipToString(WiFi.localIP()));
+}
+
+// ═══════════════════════════════════════════════════════
+//  CALIBRAGE TENSION via Firebase
+//  App envoie la vraie tension dans readings/calibrateVoltage
+//  ESP32 calcule la sensitivity, la sauvegarde en flash
+//  Remet "done" dans Firebase pour ne pas recalibrer en boucle
+// ═══════════════════════════════════════════════════════
+void checkCalibration() {
+  String calibPath = databasePath + PATH_CALIBRATE;
+  if (!Firebase.RTDB.getString(&fbdo_read, calibPath)) return;
+
+  String val = fbdo_read.stringData();
+  if (val == "" || val == "0" || val == "done") return;
+
+  float actualVoltage = val.toFloat();
+  if (actualVoltage < 100.0f || actualVoltage > 300.0f) {
+    logMsg("[Calibrage] Valeur invalide reçue : " + val);
+    return;
+  }
+
+  float rawVoltage = voltageSensor.getRmsVoltage(20);
+  if (rawVoltage < 1.0f) {
+    logMsg("[Calibrage] Aucun signal détecté sur le capteur de tension");
+    return;
+  }
+
+  float currentSensitivity = preferences.getFloat("sensitivity", SENSITIVITY_DEFAULT);
+  float newSensitivity = currentSensitivity * (actualVoltage / rawVoltage);
+
+  voltageSensor.setSensitivity(newSensitivity);
+
+  preferences.begin("irrigation", false);
+  preferences.putFloat("sensitivity", newSensitivity);
+  preferences.end();
+
+  char buf[128];
+  snprintf(buf, sizeof(buf), "[Calibrage] Brut=%.1fV  Reel=%.1fV  -> nouvelle sensitivity=%.4f",
+           rawVoltage, actualVoltage, newSensitivity);
+  logMsg(String(buf));
+
+  Firebase.RTDB.setString(&fbdo_write, calibPath, "done");
+}
+
+// ═══════════════════════════════════════════════════════
+//  FIREBASE — envoi état temps réel (pour affichage app)
+// ═══════════════════════════════════════════════════════
+void sendSensorData() {
+  unsigned long ts = getEpochTime();
+
+  // --- LECTURE DE LA TEMPÉRATURE INTERNE ---
+  // Note : la valeur brute est en Fahrenheit sur l'ESP32
+  float temp_f = temprature_sens_read();
+  float temp_c = (temp_f - 32.0) / 1.8;
+
+  // Tension AC — 20 périodes pour stabilité
+  float voltage = voltageSensor.getRmsVoltage(20);
+
+  bool waterRight = digitalRead(WATER_SENSOR_RIGHT);
+  bool waterLeft  = digitalRead(WATER_SENSOR_LEFT);
+
+  char buf[192];
+  // IMPORTANT : valveBlockedStatus/valveBlockedReason sont des objets String,
+  // il faut impérativement passer .c_str() à un %s de printf/snprintf.
+  // Les passer directement est un comportement indéfini (mémoire aléatoire).
+  snprintf(buf, sizeof(buf),
+           "[Capteurs] TempCPU=%.1fC  Tension=%.1fV  EauD=%s  EauG=%s  ValveBlocked=%s  Raison=%s",
+           temp_c, voltage,
+           waterRight ? "OUI" : "NON",
+           waterLeft  ? "OUI" : "NON",
+           valveBlockedStatus.c_str(),
+           valveBlockedReason.c_str());
+  logMsg(String(buf));
+
+  //json.set(PATH_TEMP,      String(random(300)));  // TODO: remplacer par vrai capteur
+  json.set(PATH_IP,        ipToString(WiFi.localIP()));
+  json.set(PATH_TIMESTAMP, String(ts));
+  json.set(PATH_VOLTAGE,     String(voltage, 1));
+  json.set(PATH_TEMPERATURE_CPU,   String(temp_c));
+  json.set(PATH_SIGNAL_WIFI,   String(WiFi.RSSI()));
+  json.set(PATH_WATER_RIGHT, waterRight ? "ON" : "OFF");
+  json.set(PATH_WATER_LEFT,  waterLeft  ? "ON" : "OFF");
+  json.set("valveBlocked",       valveBlockedStatus);
+  json.set("valveBlockedReason", valveBlockedReason);
+
+  if (!bootTimeSent) {
+    json.set(PATH_BOOT_TIME, String(ts));
+    bootTimeSent = true;
+  }
+
+  bool ok = Firebase.RTDB.setJSON(&fbdo_write, databasePath + "/writings", &json);
+  if (ok) {
+    sensorSendFailCount = 0;
+  } else {
+    sensorSendFailCount++;
+    logMsg("[Firebase] Echec envoi etat temps reel (" + String(sensorSendFailCount) +
+           "/" + String(MAX_CONSECUTIVE_FAILURES) + ") : " + fbdo_write.errorReason());
+    if (sensorSendFailCount >= MAX_CONSECUTIVE_FAILURES) {
+      fatalFailureRestart("envoi etat temps reel (sendSensorData)");
+    }
+  }
+}
+
+// ═══════════════════════════════════════════════════════
+//  FIREBASE — lecture commandes et contrôle relais
+//
+//  LOGIQUE POMPE (contacteur bistable) :
+//    - Relay1 (PUMP_ON)  : impulsion → contacteur s'enclenche → moteur démarre
+//    - Relay2 (PUMP_OFF) : impulsion → contacteur se désengage → moteur s'arrête
+//    - pumpState évite de répéter l'impulsion si la commande n'a pas changé
+//
+//  LOGIQUE VANNE :
+//    - Relay3 (VALVE_R) HIGH → vanne tourne vers RIGHT
+//    - Relay4 (VALVE_L) HIGH → vanne tourne vers LEFT
+//    - valveState évite de relancer le moteur si déjà en position
+//    - La vanne ne peut bouger que si la pompe est à l'arrêt (sécurité mécanique)
+//    - Si bloquée par la pompe, la commande reste en attente dans /readings/ :
+//      elle s'exécutera automatiquement dès que la pompe s'arrêtera, au cycle suivant.
+// ═══════════════════════════════════════════════════════
+void readAndControlRelays() {
+
+  // ── POMPE ────────────────────────────────────────────
+  String pumpFullPath = databasePath + PATH_PUMP;
+
+  if (Firebase.RTDB.getString(&fbdo_read, pumpFullPath)) {
+    pumpReadFailCount = 0;
+    String cmd = fbdo_read.stringData();
+    logMsg("[Pompe] Commande lue : " + cmd);
+
+    if (pumpState != PUMP_ON && (cmd == "ON" || cmd == "HIGH")) {
+      pulseRelay(RELAY_PUMP_ON);
+      pumpState = PUMP_ON;
+      logMsg("[Pompe] Demarrage -> ON (impulsion Relay1)");
+
+    } else if (pumpState != PUMP_OFF && (cmd == "OFF" || cmd == "LOW")) {
+      pulseRelay(RELAY_PUMP_OFF);
+      pumpState = PUMP_OFF;
+      logMsg("[Pompe] Arret -> OFF (impulsion Relay2)");
+    } else {
+      logMsg("[Pompe] Aucun changement (etat deja conforme a la commande)");
+    }
+  } else {
+    pumpReadFailCount++;
+    logMsg("[Pompe] Erreur lecture Firebase (" + String(pumpReadFailCount) +
+           "/" + String(MAX_CONSECUTIVE_FAILURES) + ") : " + fbdo_read.errorReason());
+    if (pumpReadFailCount >= MAX_CONSECUTIVE_FAILURES) {
+      fatalFailureRestart("lecture commande pompe");
+    }
+  }
+
+  // ── VANNE ────────────────────────────────────────────
+  String valveFullPath = databasePath + PATH_VALVE;
+
+  // Par défaut, on considère que ce n'est pas bloqué par la pompe
+  valveBlockedStatus = "NON";
+  valveBlockedReason = "Aucun";
+
+  // Lecture physique des fins de course (LOW = fin de course atteinte)
+  bool isValveLimitRightHit = (digitalRead(LIMIT_SWITCH_RIGHT) == LOW);
+  bool isValveLimitLeftHit  = (digitalRead(LIMIT_SWITCH_LEFT) == LOW);
+
+  if (Firebase.RTDB.getString(&fbdo_read, valveFullPath)) {
+    valveReadFailCount = 0;
+    String dir = fbdo_read.stringData();
+    logMsg("[Vanne] Commande lue : " + dir);
+
+    // 🟢 ORDRES DE MOUVEMENT (seulement si le fin de course correspondant n'est pas déjà atteint)
+    if (dir == "RIGHT") {
+      if (isValveLimitRightHit) {
+        // Déjà en butée à droite → on s'assure que le moteur reste éteint
+        digitalWrite(RELAY_VALVE_R, LOW);
+        valveState = VALVE_RIGHT;
+        logMsg("[Vanne] Fin de course DROITE atteinte, moteur arrete");
+
+      } else if (valveState != VALVE_RIGHT) {
+        if (pumpState == PUMP_OFF) {
+          digitalWrite(RELAY_VALVE_R, HIGH);
+          valveState = VALVE_RIGHT;
+          logMsg("[Vanne] Deplacement en cours -> DROITE");
+        } else {
+          // 🔴 Blocage détecté : la commande RIGHT reste en attente dans
+          // /readings/valveDirection, elle sera relue et exécutée
+          // automatiquement dès que la pompe passera à OFF.
+          valveBlockedStatus = "OUI";
+          valveBlockedReason = "Moteur pompe actif, veuillez couper le moteur";
+          logMsg("[Vanne] Mouvement DROITE refuse : pompe active");
+        }
+      } else {
+        logMsg("[Vanne] Deja en position DROITE, aucune action");
+      }
+    }
+    else if (dir == "LEFT") {
+      if (isValveLimitLeftHit) {
+        // Déjà en butée à gauche → on s'assure que le moteur reste éteint
+        digitalWrite(RELAY_VALVE_L, LOW);
+        valveState = VALVE_LEFT;
+        logMsg("[Vanne] Fin de course GAUCHE atteinte, moteur arrete");
+
+      } else if (valveState != VALVE_LEFT) {
+        if (pumpState == PUMP_OFF) {
+          digitalWrite(RELAY_VALVE_L, HIGH);
+          valveState = VALVE_LEFT;
+          logMsg("[Vanne] Deplacement en cours -> GAUCHE");
+        } else {
+          // 🔴 Blocage détecté : la commande LEFT reste en attente dans
+          // /readings/valveDirection, elle sera relue et exécutée
+          // automatiquement dès que la pompe passera à OFF.
+          valveBlockedStatus = "OUI";
+          valveBlockedReason = "Moteur pompe actif, veuillez couper le moteur";
+          logMsg("[Vanne] Mouvement GAUCHE refuse : pompe active");
+        }
+      } else {
+        logMsg("[Vanne] Deja en position GAUCHE, aucune action");
+      }
+    }
+
+  } else {
+    valveReadFailCount++;
+    logMsg("[Vanne] Erreur lecture Firebase (" + String(valveReadFailCount) +
+           "/" + String(MAX_CONSECUTIVE_FAILURES) + ") : " + fbdo_read.errorReason() +
+           " -- moteurs coupes par securite");
+    digitalWrite(RELAY_VALVE_R, LOW);
+    digitalWrite(RELAY_VALVE_L, LOW);
+    if (valveReadFailCount >= MAX_CONSECUTIVE_FAILURES) {
+      fatalFailureRestart("lecture commande vanne");
+    }
+  }
+
+  // ── CALIBRAGE TENSION ────────────────────────────────
+  checkCalibration();
+}
+
+// ═══════════════════════════════════════════════════════
+//  SAUVEGARDE CYCLE — dernier cycle complet
+//  Écrit (set, pas push) dans /writings/logs/ à la toute fin
+//  de chaque cycle, contenant TOUS les messages accumulés
+//  (logMsg) depuis le début du cycle, plus un instantané des
+//  états/valeurs. setJSON écrase le nœud à chaque appel : on
+//  garde toujours le dernier cycle complet, sans faire grossir
+//  la base indéfiniment.
+// ═══════════════════════════════════════════════════════
+void saveCycleLog() {
+  FirebaseJson logJson;
+
+  cycleLogCount++;
+
+  logJson.set("cycle",      String(cycleLogCount));
+  logJson.set("timestamp",  String(getEpochTime()));
+  logJson.set("pumpState",  pumpState  == PUMP_ON     ? "ON"     :
+                             pumpState  == PUMP_OFF    ? "OFF"    : "UNKNOWN");
+  logJson.set("valveState", valveState == VALVE_RIGHT  ? "RIGHT"  :
+                             valveState == VALVE_LEFT   ? "LEFT"   : "UNKNOWN");
+  logJson.set("voltage",    String(voltageSensor.getRmsVoltage(20), 1));
+  logJson.set("waterRight", digitalRead(WATER_SENSOR_RIGHT) ? "ON" : "OFF");
+  logJson.set("waterLeft",  digitalRead(WATER_SENSOR_LEFT)  ? "ON" : "OFF");
+  logJson.set("wifiRSSI",   String(WiFi.RSSI()));
+  logJson.set("valveBlocked",       valveBlockedStatus);
+  logJson.set("valveBlockedReason", valveBlockedReason);
+  logJson.set("messages",   cycleLog.length() > 0 ? cycleLog : "(aucun message)");
+
+  bool ok = Firebase.RTDB.setJSON(&fbdo_write, databasePath + "/writings/logs", &logJson);
+
+  cycleLog = "";  // reset pour le prochain cycle
+
+  // Le résultat de CETTE écriture ne peut pas être inclus dans son propre
+  // contenu (problème de l'œuf et la poule) -> on le stocke pour qu'il soit
+  // inclus dans le PROCHAIN cycle, afin qu'aucun échec ne reste uniquement sur Serial.
+  if (ok) {
+    cycleLogFailCount = 0;
+    logMsg("[Log] Cycle #" + String(cycleLogCount) + " enregistre avec succes");
+  } else {
+    cycleLogFailCount++;
+    logMsg("[Log] ECHEC enregistrement cycle #" + String(cycleLogCount) +
+           " (" + String(cycleLogFailCount) + "/" + String(MAX_CONSECUTIVE_FAILURES) +
+           ") : " + fbdo_write.errorReason());
+    // Pas d'appel à fatalFailureRestart() ici : elle appelle elle-même
+    // saveCycleLog(), ce qui créerait une récursion. On redémarre directement.
+    if (cycleLogFailCount >= MAX_CONSECUTIVE_FAILURES) {
+      Serial.println("[Systeme] ECHEC PERSISTANT enregistrement log -> redemarrage");
+      delay(500);
+      ESP.restart();
+    }
+  }
+}
+
+// ═══════════════════════════════════════════════════════
+//  SETUP
+// ═══════════════════════════════════════════════════════
+void setup() {
+  Serial.begin(115200);
+
+  // Relais éteints au démarrage
+  pinMode(RELAY_PUMP_ON,  OUTPUT); digitalWrite(RELAY_PUMP_ON,  LOW);
+  pinMode(RELAY_PUMP_OFF, OUTPUT); digitalWrite(RELAY_PUMP_OFF, LOW);
+  pinMode(RELAY_VALVE_R,  OUTPUT); digitalWrite(RELAY_VALVE_R,  LOW);
+  pinMode(RELAY_VALVE_L,  OUTPUT); digitalWrite(RELAY_VALVE_L,  LOW);
+
+  // Fins de course (actifs à LOW quand atteints, via pull-up)
+  pinMode(LIMIT_SWITCH_RIGHT, INPUT_PULLUP);
+  pinMode(LIMIT_SWITCH_LEFT, INPUT_PULLUP);
+
+  // ZMPT101B
+  analogSetAttenuation(ADC_11db);
+  analogReadResolution(12);
+
+  // Capteurs d'eau
+  pinMode(WATER_SENSOR_RIGHT, INPUT);
+  pinMode(WATER_SENSOR_LEFT,  INPUT);
+
+  // Charger sensitivity depuis flash (sauvegardée lors du calibrage)
+  preferences.begin("irrigation", false);
+  float savedSensitivity = preferences.getFloat("sensitivity", SENSITIVITY_DEFAULT);
+  preferences.end();
+  voltageSensor.setSensitivity(savedSensitivity);
+
+  // logMsg() est déjà utilisable ici : elle ne fait qu'accumuler dans cycleLog
+  // et imprimer sur Serial, elle ne pousse rien vers Firebase. L'écriture réelle
+  // n'aura lieu qu'à la fin de setup(), une fois databasePath connu.
+  logMsg("=== DEMARRAGE CARTE ===");
+  char sensBuf[64];
+  snprintf(sensBuf, sizeof(sensBuf), "[Tension] Sensitivity chargee : %.4f", savedSensitivity);
+  logMsg(String(sensBuf));
+
+  initWiFi();  // ajoute son propre message "[WiFi] Connecte, IP : ..." à cycleLog
+
+  // ───────────────────────────────────────────────────────────────
+  //  PARTIE 4/4 : ACTIVATION DU SYSTEME BOUTON (voir plus haut dans
+  //  le fichier pour le detail des parties 1, 2 et 3)
+  // ───────────────────────────────────────────────────────────────
+
+  // On (re)declare le pin en entree avec pull-up interne (deja fait
+  // dans initWiFi(), mais on le remet ici pour que ce bloc soit
+  // autonome et clair a lire).
+  pinMode(RESET_WIFI_PIN, INPUT_PULLUP);
+
+  // Active la PARTIE 1 : a partir de maintenant, handleResetButtonISR()
+  // sera appelee automatiquement a CHAQUE changement d'etat du pin
+  // (CHANGE = appui ET relachement, les deux nous interessent).
+  attachInterrupt(digitalPinToInterrupt(RESET_WIFI_PIN), handleResetButtonISR, CHANGE);
+
+  // Demarre la PARTIE 3 : lance buttonMonitorTask() comme une tache
+  // independante, qui tournera pour toujours en arriere-plan.
+  xTaskCreatePinnedToCore(
+    buttonMonitorTask,   // 1. quelle fonction executer en boucle
+    "ButtonMonitor",     // 2. nom de la tache (juste pour le debug)
+    12288,                // 3. taille de pile allouee (en octets) ->
+                          //    4096 est confortable pour WiFiManager/Preferences
+    NULL,                // 4. parametre passe a la tache (aucun ici)
+    1,                   // 5. priorite (1 = normale, comme loopTask)
+    NULL,                // 6. handle de la tache (pas besoin de le recuperer)
+    0                    // 7. coeur choisi : 0 (loop() tourne sur le coeur 1,
+                          //    donc les deux ne se genent jamais)
+  );
+
+  configTime(0, 0, NTP_SERVER);
+
+  config.api_key                  = API_KEY;
+  auth.user.email                 = USER_EMAIL;
+  auth.user.password              = USER_PASSWORD;
+  config.database_url             = DATABASE_URL;
+  config.token_status_callback    = tokenStatusCallback;
+  config.max_token_generation_retry = 5;
+
+  Firebase.reconnectWiFi(true);
+  fbdo_write.setResponseSize(4096);
+  fbdo_read.setResponseSize(4096);
+
+  Firebase.begin(&config, &auth);
+
+  logMsg("[Firebase] En attente de l'UID...");
+  unsigned long waitStart = millis();
+  while (auth.token.uid == "") {
+    Serial.print('.');   // simple indicateur visuel, pas utile à stocker
+    delay(1000);
+
+    // Sécurité : si l'authentification Firebase ne répond jamais,
+    // on ne reste pas bloqué indéfiniment -> redémarrage contrôlé.
+    if (millis() - waitStart >= UID_WAIT_TIMEOUT_MS) {
+      Serial.println();
+      Serial.println("[Firebase] Timeout attente UID -> redemarrage");
+      delay(500);
+      ESP.restart();
+    }
+  }
+  unsigned long waitSeconds = (millis() - waitStart) / 1000;
+
+  uid          = auth.token.uid.c_str();
+  databasePath = "/UsersData/" + uid;
+
+  logMsg("[Firebase] UID obtenu en " + String(waitSeconds) + "s : " + uid);
+  saveCycleLog();   // enregistre tout l'historique de démarrage accumulé jusqu'ici
+}
+
+
+// ═══════════════════════════════════════════════════════
+//  LOOP
+// ═══════════════════════════════════════════════════════
+void loop() {
+
+  // Rien a faire ici pour le bouton BOOT : il est entierement gere
+  // en arriere-plan par la PARTIE 3 (buttonMonitorTask), lancee une
+  // seule fois dans setup(). Voir plus haut dans le fichier pour le
+  // detail des 4 parties (interruption / traitement / tache / activation).
+
+  // Redémarrage préventif périodique (limite les problèmes mémoire/heap
+  // connus sur les connexions Firebase/SSL longue durée sur ESP32).
+  // On le journalise clairement avant de redémarrer, pour le distinguer
+  // dans l'historique d'un vrai crash/erreur.
+  if (millis() >= RESTART_INTERVAL_MS) {
+    logMsg("[Systeme] Redemarrage preventif planifie apres " + String(millis() / 1000) + "s de fonctionnement");
+    saveCycleLog();
+    delay(500);
+    ESP.restart();
+  }
+
+  if (!Firebase.ready()) return;
+
+  // Envoi état temps réel toutes les SEND_INTERVAL ms
+  if (millis() - sendDataPrevMillis >= SEND_INTERVAL || sendDataPrevMillis == 0) {
+    sendDataPrevMillis = millis();
+    sendSensorData();
+  }
+
+  // Lecture commandes et contrôle relais à chaque cycle
+  readAndControlRelays();
+
+  // Enregistre le dernier cycle complet dans /writings/logs
+  saveCycleLog();
+
+  delay(5000);
+}
